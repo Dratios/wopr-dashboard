@@ -66,3 +66,15 @@ systeme:
   signalerRebootRequis: true
   # Signaler l'absence de pare-feu actif (nftables / ufw / firewalld).
   signalerAbsencePareFeu: true
+
+hysteresis:
+  # Une alerte active ne disparaît qu'une fois la mesure repassée de cette marge
+  # sous son seuil. Sans cela, une valeur qui hésite autour d'un seuil fait
+  # apparaître et disparaître l'alerte en boucle (et autant de Telegram).
+  tempC: 3
+  disquePct: 1
+  chargeRatio: 0.1
+  memoirePct: 2
+  swapPct: 5
+  vramPct: 3
+  gatewayMs: 5
