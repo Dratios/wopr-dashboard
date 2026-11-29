@@ -42,6 +42,10 @@ DEFAULTS: Dict[str, Any] = {
     "docker": {"restartsWarn": 3, "restartsCrit": 10, "signalerArretsInattendus": True},
     "reseau": {"erreursWarn": 100, "gatewayWarnMs": 20},
     "systeme": {"signalerRebootRequis": True, "signalerAbsencePareFeu": True},
+    # Hystérésis : une alerte active ne disparaît qu'une fois la mesure repassée
+    # nettement sous son seuil, pas au premier dixième en dessous.
+    "hysteresis": {"tempC": 3, "disquePct": 1, "chargeRatio": 0.1,
+                   "memoirePct": 2, "swapPct": 5, "vramPct": 3, "gatewayMs": 5},
 }
 
 
@@ -149,6 +153,22 @@ class AlertEngine:
 
     # --------------------------------------------------------------- évaluation
 
+    def _band(self, aid: str, value: float, warn: float, crit: float,
+              margin: float) -> Optional[str]:
+        """Niveau d'une mesure à seuils, avec hystérésis.
+
+        Sans elle, une température qui hésite entre 84 et 86 °C autour d'un seuil
+        à 85 fait apparaître et disparaître l'alerte toutes les quelques secondes.
+        Une alerte déjà active garde son niveau tant que la mesure n'est pas
+        redescendue de `margin` sous le seuil correspondant.
+        """
+        previous = (self._tracked.get(aid) or {}).get("level")
+        if value >= crit or (previous == "err" and value > crit - margin):
+            return "err"
+        if value >= warn or (previous in ("warn", "err") and value > warn - margin):
+            return "warn"
+        return None
+
     def evaluate(self, cpu_ram: Dict[str, Any], thermal: Dict[str, Any],
                  storage: Dict[str, Any], docker_data: Dict[str, Any],
                  gpu_data: Dict[str, Any], system: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -160,14 +180,20 @@ class AlertEngine:
                         "message": message, "notify": notify})
 
         cfg = self.config
+        hys = cfg.get("hysteresis") or DEFAULTS["hysteresis"]
+
+        def margin(key: str) -> float:
+            return float(hys.get(key, DEFAULTS["hysteresis"][key]))
 
         # --- Températures ----------------------------------------------------
         for s in thermal.get("sensors", []):
-            if s["tempC"] >= s["critC"]:
-                add(f"temp-{s['id']}", "err", s["label"],
+            aid = f"temp-{s['id']}"
+            level = self._band(aid, s["tempC"], s["warnC"], s["critC"], margin("tempC"))
+            if level == "err":
+                add(aid, "err", s["label"],
                     f"Température critique : {s['tempC']} °C (seuil {s['critC']} °C)")
-            elif s["tempC"] >= s["warnC"]:
-                add(f"temp-{s['id']}", "warn", s["label"],
+            elif level == "warn":
+                add(aid, "warn", s["label"],
                     f"Température élevée : {s['tempC']} °C (seuil {s['warnC']} °C)")
 
         # --- Ventilateurs ----------------------------------------------------
@@ -189,10 +215,12 @@ class AlertEngine:
             limits = self.mount_thresholds(m["path"])
             warn, crit = limits["warnPct"], limits["critPct"]
             free = m["totalGiB"] - m["usedGiB"]
-            if m["usedPct"] >= crit:
+            level = self._band(f"disk-{m['path']}", m["usedPct"], warn, crit,
+                               margin("disquePct"))
+            if level == "err":
                 add(f"disk-{m['path']}", "err", m["path"],
                     f"Espace disque critique : {m['usedPct']} % occupés, {free:.0f} Gio libres")
-            elif m["usedPct"] >= warn:
+            elif level == "warn":
                 add(f"disk-{m['path']}", "warn", m["path"],
                     f"Espace disque à surveiller : {m['usedPct']} % occupés, {free:.0f} Gio libres")
 
@@ -200,25 +228,30 @@ class AlertEngine:
         threads = cpu_ram["cpu"].get("threads") or 1
         load5 = cpu_ram["cpu"]["loadavg"][1]
         ratio = load5 / threads
-        if ratio >= cfg["charge"]["critRatio"]:
+        level = self._band("load", ratio, cfg["charge"]["warnRatio"],
+                           cfg["charge"]["critRatio"], margin("chargeRatio"))
+        if level == "err":
             add("load", "err", "Processeur",
                 f"Charge très élevée : {load5} sur 5 min pour {threads} threads")
-        elif ratio >= cfg["charge"]["warnRatio"]:
+        elif level == "warn":
             add("load", "warn", "Processeur",
                 f"Charge soutenue : {load5} sur 5 min pour {threads} threads")
 
         ram = cpu_ram["ram"]
         if ram["totalGiB"]:
             ram_pct = ram["usedGiB"] / ram["totalGiB"] * 100
-            if ram_pct >= cfg["memoire"]["critPct"]:
+            level = self._band("ram", ram_pct, cfg["memoire"]["warnPct"],
+                               cfg["memoire"]["critPct"], margin("memoirePct"))
+            if level == "err":
                 add("ram", "err", "Mémoire vive",
                     f"Mémoire presque saturée : {ram_pct:.0f} % utilisés")
-            elif ram_pct >= cfg["memoire"]["warnPct"]:
+            elif level == "warn":
                 add("ram", "warn", "Mémoire vive",
                     f"Mémoire fortement occupée : {ram_pct:.0f} % utilisés")
         if ram["swapTotalGiB"]:
             swap_pct = ram["swapUsedGiB"] / ram["swapTotalGiB"] * 100
-            if swap_pct >= cfg["memoire"]["swapWarnPct"]:
+            if self._band("swap", swap_pct, cfg["memoire"]["swapWarnPct"], float("inf"),
+                          margin("swapPct")):
                 add("swap", "warn", "Mémoire vive",
                     f"Recours important au fichier d'échange : {swap_pct:.0f} %")
 
@@ -231,18 +264,22 @@ class AlertEngine:
             label = f"GPU {g['index']} — {g['name']}"
             if g["memTotalMiB"]:
                 vram_pct = g["memUsedMiB"] / g["memTotalMiB"] * 100
-                if vram_pct >= gpu_cfg["vramCritPct"]:
+                level = self._band(f"vram-{g['index']}", vram_pct, gpu_cfg["vramWarnPct"],
+                                   gpu_cfg["vramCritPct"], margin("vramPct"))
+                if level == "err":
                     add(f"vram-{g['index']}", "err", label,
                         f"VRAM saturée : {vram_pct:.0f} % de {g['memTotalMiB']} Mio")
-                elif vram_pct >= gpu_cfg["vramWarnPct"]:
+                elif level == "warn":
                     add(f"vram-{g['index']}", "warn", label,
                         f"VRAM très occupée : {vram_pct:.0f} %")
             temp = g.get("tempC")
             if temp is not None:
-                if temp >= gpu_cfg["tempCritC"]:
+                level = self._band(f"gputemp-{g['index']}", temp, gpu_cfg["tempWarnC"],
+                                   gpu_cfg["tempCritC"], margin("tempC"))
+                if level == "err":
                     add(f"gputemp-{g['index']}", "err", label,
                         f"Température critique : {temp} °C")
-                elif temp >= gpu_cfg["tempWarnC"]:
+                elif level == "warn":
                     add(f"gputemp-{g['index']}", "warn", label,
                         f"Température élevée : {temp} °C")
 
@@ -289,7 +326,9 @@ class AlertEngine:
         if gateway.get("pingMs") is None and gateway.get("ip"):
             add("gateway", "err", "Réseau",
                 f"Passerelle {gateway['ip']} injoignable")
-        elif (gateway.get("pingMs") or 0) >= net_cfg["gatewayWarnMs"]:
+        elif gateway.get("pingMs") is not None and self._band(
+                "gateway", gateway["pingMs"], net_cfg["gatewayWarnMs"], float("inf"),
+                margin("gatewayMs")):
             add("gateway", "warn", "Réseau",
                 f"Latence élevée vers la passerelle : {gateway['pingMs']} ms")
 
