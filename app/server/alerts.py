@@ -17,6 +17,7 @@ Deux propriétés qui comptent en usage réel :
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -27,6 +28,9 @@ from . import confwrite, settings, telegram
 from .state_file import load_section, save_section
 
 log = logging.getLogger("wopr.alerts")
+
+# Nom attribué par Docker à un conteneur lancé sans `--name` : adjectif_nom.
+_DOCKER_RANDOM_NAME = re.compile(r"^[a-z]+_[a-z]+$")
 
 
 def _iso(ts: Optional[float] = None) -> str:
@@ -134,6 +138,12 @@ class AlertEngine:
 
     def _load_state(self) -> None:
         self._tracked = load_section(self.state_path, "alerts")
+        # Les alertes de conteneur étaient indexées par identifiant Docker ; elles
+        # le sont désormais par « stack:nom ». On oublie les anciennes sans les
+        # « résoudre », sinon la mise à jour enverrait une rafale de « ✅ Résolu ».
+        for aid in [a for a in self._tracked
+                    if a.startswith(("ctr-", "ctrrestart-")) and ":" not in a]:
+            self._tracked.pop(aid, None)
 
     def _save_state(self) -> None:
         save_section(self.state_path, "alerts", self._tracked)
@@ -252,8 +262,15 @@ class AlertEngine:
             swap_pct = ram["swapUsedGiB"] / ram["swapTotalGiB"] * 100
             if self._band("swap", swap_pct, cfg["memoire"]["swapWarnPct"], float("inf"),
                           margin("swapPct")):
+                # Linux remplit le swap de pages dormantes et ne les rapatrie pas :
+                # un swap plein avec de la RAM libre n'est pas un problème. On
+                # l'affiche, mais on ne prévient que si la RAM est elle aussi sous
+                # pression.
+                ram_tight = bool(ram["totalGiB"]) and (
+                    ram["usedGiB"] / ram["totalGiB"] * 100 >= cfg["memoire"]["warnPct"])
                 add("swap", "warn", "Mémoire vive",
-                    f"Recours important au fichier d'échange : {swap_pct:.0f} %")
+                    f"Recours important au fichier d'échange : {swap_pct:.0f} %",
+                    notify=ram_tight)
 
         # --- GPU -------------------------------------------------------------
         gpu_cfg = cfg["gpu"]
@@ -288,25 +305,40 @@ class AlertEngine:
         for stack in docker_data.get("stacks", []):
             for c in stack["containers"]:
                 label = f"{c['name']} ({stack['name']})"
+                # Identité par stack et nom, pas par identifiant Docker : un
+                # conteneur recréé par compose change d'identifiant, et chaque
+                # recréation devenait une nouvelle alerte qui échappait à
+                # l'anti-répétition.
+                key = f"{stack['name']}:{c['name']}"
+                # Ne notifier que les services. Les conteneurs jetables (compose
+                # run, `docker run` manuel, conteneurs lancés par un programme et
+                # baptisés au hasard par Docker, « cool_mccarthy ») restent
+                # visibles dans le dashboard mais ne réveillent personne.
+                persistent = c.get("restartPolicy") in ("unless-stopped", "always", "on-failure")
+                throwaway = c.get("oneOff") or (
+                    not persistent and (c.get("managedBy") == "manual"
+                                        or _DOCKER_RANDOM_NAME.match(c["name"])))
+                service = not throwaway
                 if c["state"] == "restarting":
-                    add(f"ctr-{c['id']}", "err", label,
-                        "Conteneur en boucle de redémarrage")
+                    add(f"ctr-{key}", "err", label,
+                        "Conteneur en boucle de redémarrage", notify=service)
                 elif c["health"] == "unhealthy":
-                    add(f"ctr-{c['id']}", "err", label,
-                        "Le healthcheck du conteneur échoue")
+                    add(f"ctr-{key}", "err", label,
+                        "Le healthcheck du conteneur échoue", notify=service)
                 elif (docker_cfg.get("signalerArretsInattendus")
                       and c["state"] == "stopped"
                       and c.get("restartPolicy") in ("unless-stopped", "always")):
-                    add(f"ctr-{c['id']}", "warn", label,
-                        "Conteneur arrêté alors que sa politique est de redémarrer seul")
+                    add(f"ctr-{key}", "warn", label,
+                        "Conteneur arrêté alors que sa politique est de redémarrer seul",
+                        notify=service)
 
                 restarts = c.get("restarts") or 0
                 if restarts >= docker_cfg["restartsCrit"]:
-                    add(f"ctrrestart-{c['id']}", "err", label,
-                        f"{restarts} redémarrages enregistrés")
+                    add(f"ctrrestart-{key}", "err", label,
+                        f"{restarts} redémarrages enregistrés", notify=service)
                 elif restarts >= docker_cfg["restartsWarn"]:
-                    add(f"ctrrestart-{c['id']}", "warn", label,
-                        f"{restarts} redémarrages enregistrés")
+                    add(f"ctrrestart-{key}", "warn", label,
+                        f"{restarts} redémarrages enregistrés", notify=service)
 
         if docker_data.get("available") is False:
             add("docker-down", "err", "Démon Docker",

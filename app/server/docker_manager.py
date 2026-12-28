@@ -361,6 +361,9 @@ class DockerManager:
                 "owner": owner,
                 "usesGpu": uses_gpu or None,
                 "restarts": restart_count,
+                # Conteneur ponctuel lancé par `docker compose run` : nom
+                # aléatoire, durée de vie courte, pas un service à surveiller.
+                "oneOff": str(labels.get("com.docker.compose.oneoff", "")).lower() == "true",
                 "privileged": bool(host_config.get("Privileged")),
                 "restartPolicy": (host_config.get("RestartPolicy") or {}).get("Name"),
                 "networkMode": host_config.get("NetworkMode"),
