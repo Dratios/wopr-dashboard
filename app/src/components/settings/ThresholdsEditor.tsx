@@ -23,6 +23,7 @@ const SECTION_LABELS: Record<string, string> = {
   docker: 'Conteneurs',
   reseau: 'Réseau',
   systeme: 'Système',
+  hysteresis: 'Hystérésis (marge avant de clore une alerte)',
 };
 
 const KEY_LABELS: Record<string, { label: string; help?: string; unit?: string }> = {
@@ -48,6 +49,17 @@ const KEY_LABELS: Record<string, { label: string; help?: string; unit?: string }
   gatewayWarnMs: { label: 'Latence passerelle', unit: 'ms' },
   signalerRebootRequis: { label: 'Signaler qu\'un redémarrage est requis' },
   signalerAbsencePareFeu: { label: 'Signaler l\'absence de pare-feu' },
+  tempC: {
+    label: 'Températures',
+    unit: '°C',
+    help: 'Une alerte active ne disparaît qu\'une fois la mesure repassée de cette marge sous son seuil.',
+  },
+  disquePct: { label: 'Disques', unit: 'pts' },
+  chargeRatio: { label: 'Charge processeur' },
+  memoirePct: { label: 'Mémoire vive', unit: 'pts' },
+  swapPct: { label: 'Swap', unit: 'pts' },
+  vramPct: { label: 'VRAM', unit: 'pts' },
+  gatewayMs: { label: 'Latence passerelle', unit: 'ms' },
 };
 
 type Content = Record<string, any>;

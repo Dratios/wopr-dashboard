@@ -153,12 +153,20 @@ SETTINGS: List[Setting] = [
             "N'envoyer qu'après ce temps de persistance. C'est ce qui empêche une "
             "pointe de charge de trois secondes de réveiller quelqu'un la nuit.",
             "int", 60, unit="s", min=0, max=3600),
+    Setting("notifications.resolveDelayS", "notifications", "Délai avant résolution",
+            "Une alerte doit avoir disparu depuis ce temps pour être considérée comme "
+            "résolue. Si elle revient avant, aucun message n'est envoyé : c'est ce qui "
+            "empêche une valeur qui oscille autour d'un seuil d'envoyer une paire "
+            "alerte/résolution à chaque passage.",
+            "int", 600, unit="s", min=0, max=86400),
     Setting("notifications.groupWindowS", "notifications", "Fenêtre de groupement",
             "Attendre ce délai et réunir les alertes simultanées en un seul message, "
             "au lieu d'une rafale. 0 désactive le groupement.",
             "int", 20, unit="s", min=0, max=600),
     Setting("notifications.cooldownS", "notifications", "Anti-répétition",
-            "Délai minimal avant de renotifier une même alerte qui clignote.",
+            "Délai minimal entre deux épisodes notifiés d'une même alerte. Une alerte "
+            "qui revient plus tôt est différée jusqu'à la fin de ce délai, et oubliée "
+            "si elle a disparu d'ici là.",
             "int", 900, unit="s", env="WOPR_TELEGRAM_COOLDOWN_S", min=0, max=86400),
     Setting("notifications.repeatEveryH", "notifications", "Relance périodique",
             "Répéter une alerte toujours pas résolue à cet intervalle. 0 = jamais.",

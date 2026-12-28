@@ -13,6 +13,11 @@ cet ordre :
     interrupteur général → famille d'alerte → délai de confirmation →
     anti-répétition → heures calmes → débit maximal → groupement
 
+La résolution a son propre délai : une alerte n'est déclarée résolue qu'après
+être restée absente `resolveDelayS` secondes. Si elle revient avant, c'est le même
+épisode et personne n'est dérangé. Sans ce délai, une mesure qui oscille autour
+d'un seuil produisait une paire « alerte / résolu » à chaque passage.
+
 Chaque décision, envoi comme suppression, est écrite dans le journal des
 notifications (`data/audit.db`). C'est ce qui rend les règles vérifiables : sans
 ce journal, on ne saurait pas distinguer « rien ne s'est passé » de « le message
@@ -53,6 +58,8 @@ _audit: Any = None
 _notified: Dict[str, Dict[str, Any]] = {}
 # Alertes en attente de confirmation : id -> {"deadline": float, "alert": {...}}
 _confirming: Dict[str, Dict[str, Any]] = {}
+# Résolutions en attente de stabilisation : id -> {"deadline": float, "alert": {...}}
+_resolving: Dict[str, Dict[str, Any]] = {}
 # Messages en attente de regroupement, et messages retenus par les heures calmes.
 _group: List[Dict[str, Any]] = []
 _group_deadline: float = 0.0
@@ -293,39 +300,76 @@ def _handle_alert(alert: Dict[str, Any], resolved: bool) -> None:
                 # L'apparition correspondante n'a jamais été notifiée : il n'y a
                 # rien à « résoudre » du point de vue de la personne qui lit.
                 return
-            entry["notified"] = False
-            _save()
-            _, rule = _family_rule(aid)
-            if not _s("notifyResolved") or not rule.get("resolved", True):
-                drop("résolutions non notifiées pour cette famille")
+            if float(_s("resolveDelayS")) > 0:
+                # On attend que la disparition tienne avant d'écrire « résolu ».
+                _resolving.setdefault(
+                    aid, {"deadline": now + float(_s("resolveDelayS")), "alert": dict(alert)})
                 return
         else:
+            if _resolving.pop(aid, None) is not None:
+                # Revenue avant d'avoir été déclarée résolue : même épisode, déjà
+                # notifié. Rien à envoyer.
+                drop("revenue avant la fin du délai de résolution (même épisode)")
+                return
             if not allowed:
                 drop(refusal)
                 return
-            if entry["notified"] and now - entry["lastSentAt"] < float(_s("cooldownS")):
+            cooldown = float(_s("cooldownS"))
+            if entry["notified"] and now - entry["lastSentAt"] < cooldown:
                 drop("anti-répétition")
                 return
 
-            delay = float(_s("confirmDelayS"))
-            if delay > 0 and aid not in _confirming:
-                # On retient l'alerte : si elle disparaît avant l'échéance, elle
-                # n'aura jamais réveillé personne.
-                _confirming[aid] = {"deadline": now + delay, "alert": dict(alert)}
-                _journal("alert", title, False, alert_id=aid, family=fam, level=level,
-                         reason=f"en attente de confirmation ({int(delay)} s)")
+            # Délai de confirmation, prolongé si besoin jusqu'à la fin de
+            # l'anti-répétition : une alerte qui revient trop tôt après le dernier
+            # épisode n'est pas perdue, seulement différée — et oubliée si elle
+            # disparaît d'ici là.
+            deadline = now + float(_s("confirmDelayS"))
+            if entry["lastSentAt"] > 0:
+                deadline = max(deadline, entry["lastSentAt"] + cooldown)
+            if deadline > now:
+                if aid not in _confirming:
+                    _confirming[aid] = {"deadline": deadline, "alert": dict(alert)}
+                    _journal("alert", title, False, alert_id=aid, family=fam, level=level,
+                             reason=f"en attente de confirmation ({int(deadline - now)} s)")
                 return
             _confirming.pop(aid, None)
             entry["notified"] = True
             entry["lastSentAt"] = now
             _save()
 
+    if resolved:
+        _finish_resolution(alert, now)
+        return
+
     item = {
-        "kind": "resolved" if resolved else "alert",
-        "title": title, "text": _format(alert, resolved),
+        "kind": "alert",
+        "title": title, "text": _format(alert, False),
         "alertId": aid, "family": fam, "level": level,
     }
     _maybe_quiet(item, critical=(level == "err"))
+
+
+def _finish_resolution(alert: Dict[str, Any], now: float) -> None:
+    """Résolution confirmée : clôt l'épisode et, si les règles l'autorisent, l'annonce."""
+    aid = str(alert.get("id", ""))
+    with _lock:
+        entry = _notified.setdefault(aid, {"lastSentAt": 0.0, "notified": False})
+        if not entry["notified"]:
+            return
+        entry["notified"] = False
+        # L'anti-répétition court à partir de la fin de l'épisode.
+        entry["lastSentAt"] = now
+        _save()
+    fam, rule = _family_rule(aid)
+    title = f"{alert.get('component', '?')} — {alert.get('message', '')}"[:200]
+    level = str(alert.get("level", ""))
+    if not _s("notifyResolved") or not rule.get("resolved", True):
+        _journal("resolved", title, False, alert_id=aid, family=fam, level=level,
+                 reason="résolutions non notifiées pour cette famille")
+        return
+    _maybe_quiet({"kind": "resolved", "title": title, "text": _format(alert, True),
+                  "alertId": aid, "family": fam, "level": level},
+                 critical=(level == "err"))
 
 
 def _maybe_quiet(item: Dict[str, Any], *, critical: bool) -> None:
@@ -405,6 +449,13 @@ def _ticker() -> None:
                               "text": _format(alert, False), "alertId": aid,
                               "family": fam, "level": level},
                              critical=(level == "err"))
+
+            # Résolutions restées stables pendant tout le délai.
+            with _lock:
+                due = [aid for aid, r in _resolving.items() if r["deadline"] <= now]
+                settled = [_resolving.pop(aid)["alert"] for aid in due]
+            for alert in settled:
+                _finish_resolution(alert, now)
 
             # Fenêtre de groupement close.
             with _lock:

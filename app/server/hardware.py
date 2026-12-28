@@ -115,6 +115,13 @@ def dmi() -> Dict[str, str]:
 # ------------------------------------------------------------------------- hwmon
 
 
+# Ventilateurs vus en rotation au moins une fois depuis le démarrage, par
+# (puce, index). Un header vide ne tourne jamais : sans cette mémoire, il passait
+# pour « en panne » dès que la courbe le commandait sous 90 %, et pour « absent »
+# au-dessus — d'où une alerte qui clignotait au rythme de la courbe.
+_seen_spinning: set = set()
+
+
 class HwmonChip:
     def __init__(self, path: str) -> None:
         self.path = path
@@ -203,6 +210,8 @@ class HwmonChip:
             # présenter comme un ventilateur en panne :
             #   - on demande du régime et rien ne tourne (prise non branchée) ;
             #   - le header n'a même pas de sortie PWM et ne mesure rien.
+            if rpm > 0:
+                _seen_spinning.add((self.name, idx))
             if rpm == 0 and (duty >= 90 or not controllable):
                 continue
 
@@ -226,7 +235,11 @@ class HwmonChip:
                 "enableValue": enable,
                 # Un ventilateur qui ne tourne plus alors qu'on lui demande du
                 # régime : là, c'est une vraie panne.
-                "fault": "stall" if (rpm == 0 and 0 < duty < 90) else None,
+                # Seulement pour un ventilateur déjà vu tourner : un header qui
+                # n'a jamais rien mesuré est vide, pas en panne.
+                "fault": ("stall" if (rpm == 0 and 0 < duty < 90
+                                      and (self.name, idx) in _seen_spinning)
+                          else None),
             })
         return out
 

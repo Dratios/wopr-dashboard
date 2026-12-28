@@ -126,6 +126,23 @@ def _sample_and_record() -> Dict[str, float]:
     return sample
 
 
+# Évaluation des alertes en arrière-plan. Auparavant, elles n'étaient recalculées
+# que lorsqu'une page du dashboard était ouverte : fermer l'onglet figeait l'état.
+# Une alerte en cours de confirmation partait alors sur Telegram même si la
+# condition avait disparu entre-temps, puis sa « résolution » arrivait d'un bloc à
+# la réouverture de la page — et rien n'était détecté onglet fermé.
+ALERT_EVAL_INTERVAL_S = 10.0
+_alert_loop_stop = threading.Event()
+
+
+def _alert_loop() -> None:
+    while not _alert_loop_stop.wait(ALERT_EVAL_INTERVAL_S):
+        try:
+            evaluate_alerts(snapshot())
+        except Exception:
+            log.exception("évaluation des alertes en arrière-plan impossible")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("démarrage du dashboard WOPR")
@@ -134,6 +151,8 @@ async def lifespan(app: FastAPI):
     fans.start()
     modes.start()
     telegram.start(STATE_PATH, audit)
+    _alert_loop_stop.clear()
+    threading.Thread(target=_alert_loop, name="wopr-alerts", daemon=True).start()
     # Remet la machine dans l'état que l'interface annonce : sans cela, après un
     # redémarrage du conteneur, le mode affiché ne correspondrait plus aux
     # réglages réels du CPU et du GPU.
@@ -148,6 +167,7 @@ async def lifespan(app: FastAPI):
     collector.history.stop()
     history_db.stop()
     modes.stop()
+    _alert_loop_stop.set()
     telegram.stop()
     fans.shutdown()     # rend les ventilateurs à la carte mère
     docker_mgr.shutdown()
